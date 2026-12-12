@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/umbot-wechat-adapter.svg)](https://www.npmjs.com/package/umbot-wechat-adapter)
 [![npm downloads](https://img.shields.io/npm/dm/umbot-wechat-adapter.svg)](https://www.npmjs.com/package/umbot-wechat-adapter)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![umbot](https://img.shields.io/badge/umbot-adapter-blue)](https://github.com/max36895/universal_bot-ts)
+[![umbot ^3.2](https://img.shields.io/badge/umbot-%5E3.2-blue)](https://www.npmjs.com/package/umbot)
 
 > **TL;DR:** `umbot-wechat-adapter` connects a **WeChat Official Account** to the [umbot](https://github.com/max36895/universal_bot-ts)
 > framework: the same commands, steps, buttons, cards and user data you already wrote for Telegram or Alice, now on WeChat.
@@ -29,7 +29,7 @@ sent through the **Customer Service API** (`message/custom/send`) instead of the
 ## 📋 Requirements
 
 - Node.js `>= 20.19.0`
-- `umbot ^3.1.0` (peer dependency; deduplication of WeChat retries needs `umbot >= 3.1.3`)
+- `umbot ^3.2.0` (peer dependency; message addressing of 3.2 — see Limitations)
 - A WeChat Official Account with `Token`, `AppID` and `AppSecret`
 
 ## 🚀 Quick Start
@@ -59,11 +59,21 @@ export const bot = new Bot()
     });
 ```
 
-### 3. The HTTP layer (required)
+### 3. The HTTP layer
 
-> ⚠️ **`bot.start()` does not work with WeChat.** umbot's built-in server accepts only `POST` with a JSON body,
-> while WeChat sends **XML** and verifies the URL with a **`GET`**. Wire the endpoint yourself and hand umbot a
-> parsed object — the adapter ships the three helpers you need.
+With umbot 3.2 the adapter implements `handleIngress`, so the built-in server understands WeChat directly:
+
+```ts
+await bot.start('0.0.0.0', 3000); // POST / — XML webhooks + GET ?echostr= verification
+```
+
+The ingress verifies `signature/timestamp/nonce` from the query string, answers the GET verification with
+`echostr` and parses the XML body. `signature_max_age` (default 300 s) limits how old a signature may be.
+
+**Serverless or an existing HTTP framework.** `bot.start()` reads plain HTTP only; if the function already has the
+raw body and query string, pass the parsed object to `bot.webhookEvent()` and duplicate the signature triple into
+headers (`x-wechat-signature`, `x-wechat-timestamp`, `x-wechat-nonce`) — the legacy path has no access to the URL.
+The adapter ships the three helpers you need.
 
 ```ts
 import { createServer } from 'http';
@@ -132,12 +142,15 @@ createServer(async (req, res) => {
 **Why acknowledge first.** WeChat closes the connection and repeats the delivery (up to three times) if it gets no
 response within 5 seconds, while `bot.webhookEvent()` resolves only after the reply has been sent through the
 Customer Service API (`access_token`, media upload, sending). A slow reply would come back as duplicates.
+For `bot.start()` the adapter declares `getAckDeadline() = 5000` and sets `platformOptions.ackEarly` with an empty
+body, so the HTTP request is acknowledged before the Customer Service API call finishes. `bot.webhookEvent()` (the
+serverless path) never sends early acks and needs the manual acknowledgement above.
 
 **Serverless** (a cloud function stops right after the response): `await bot.webhookEvent(...)` and then return an
-empty body. Repeated deliveries of the same message are recognised by `MsgId` (events — by sender, time and event
-type) and processed once — umbot `>= 3.1.3` does this through the adapter's `getDeliveryId()`. Always answer WeChat
-with an empty body, not with `result.body`: for a repeated delivery it is `'ok'`, and WeChat expects either an
-empty string or a passive XML reply.
+empty body. Repeated deliveries of the same message are recognised by `MsgId` (events — by sender, time, event type
+and `EventKey`) and processed once — umbot `>= 3.1.3` does this through the adapter's `getDeliveryId()`. Always
+answer WeChat with an empty body, not with `result.body`: for a repeated delivery it is `'ok'`, and WeChat expects
+either an empty string or a passive XML reply.
 
 The same three headers work behind Express, Fastify or a serverless function — only the way you read
 `req.query` / `req.body` changes.
@@ -165,23 +178,30 @@ any user. With `signature_max_age` it is accepted only for 5 minutes; keep the s
 
 ## 🧭 Event mapping
 
-| WeChat                          | `ctx.eventType` | Notes                                                     |
-| ------------------------------- | --------------- | --------------------------------------------------------- |
-| `text`                          | `message`       | —                                                         |
-| `voice`                         | `voice`         | `ctx.userCommand` = `Recognition` (speech recognition on) |
-| `image`                         | `photo`         | `ctx.userMeta` = `{ PicUrl, MediaId }`                    |
-| `video` / `shortvideo`          | `video`         | `ctx.userMeta` = `{ MediaId, ThumbMediaId }`              |
-| `location`                      | `location`      | `ctx.userMeta` = coordinates + `Label`                    |
-| `link`                          | `message`       | `ctx.userMeta` = `{ Url, Title, Description }`            |
-| event `subscribe`               | `subscribed`    | `ctx.userCommand = 'start'`, `messageId = 0`              |
-| event `subscribe` with QR scene | `start`         | scene + ticket in `ctx.payload`                           |
-| event `unsubscribe`             | `unsubscribed`  | `skipAutoReply` — nothing can be sent any more            |
-| event `CLICK` / `SCAN`          | `callback`      | `EventKey` normalised into `ctx.userCommand`              |
-| event `VIEW`                    | `callback`      | `skipAutoReply`                                           |
-| event `LOCATION`                | `location`      | background location report                                |
+| WeChat                          | `ctx.eventType`  | Notes                                                     |
+| ------------------------------- | ---------------- | --------------------------------------------------------- |
+| `text`                          | `message`        | —                                                         |
+| `voice`                         | `voice`          | `ctx.userCommand` = `Recognition` (speech recognition on) |
+| `image`                         | `photo`          | `ctx.userMeta` = `{ PicUrl, MediaId }`                    |
+| `video` / `shortvideo`          | `video`          | `ctx.userMeta` = `{ MediaId, ThumbMediaId }`              |
+| `location`                      | `location`       | `ctx.userMeta` = coordinates + `Label`                    |
+| `link`                          | `message`        | `ctx.userMeta` = `{ Url, Title, Description }`            |
+| event `subscribe`               | `subscribed`     | `ctx.userCommand = 'start'`, `messageId = 0`              |
+| event `subscribe` with QR scene | `start`          | scene + ticket in `ctx.payload`                           |
+| event `unsubscribe`             | `unsubscribed`   | `skipAutoReply` — nothing can be sent any more            |
+| event `CLICK` / `SCAN`          | `callback`       | `EventKey` normalised into `ctx.userCommand`              |
+| event `VIEW`                    | `wechat.service` | `skipAutoReply`, handlers only                            |
+| event `LOCATION`                | `location`       | background location report                                |
 
-Unknown message types and service events (`TEMPLATESENDJOBFINISH`, …) set `skipAutoReply` and are answered with
-an empty `200` — returning an error would make WeChat retry the delivery.
+Unknown message types and service events (`TEMPLATESENDJOBFINISH`, …) become `wechat.service`: `skipAutoReply` is
+set, commands, steps and fallback do not run, and the event is answered with an empty `200` — returning an error
+would make WeChat retry the delivery. Observe such events (and menu `VIEW` clicks) through the custom event type:
+
+```ts
+bot.addEvent('wechat.service', (ctx) => {
+    console.log('WeChat service event', ctx.payload);
+});
+```
 
 Because `CLICK` uses `pUtils.normalizeActionPayload`, a menu item whose key is `buy` (or `{"command":"buy"}`)
 triggers `bot.addAction('buy', …)` / `bot.addCommand('buy', …)` with no manual parsing.
@@ -224,8 +244,10 @@ const menu = buttons.getButtons(WeChatButton.menuButtonsProcessing);
 ## 🖼 Media
 
 ```ts
+ctx.text = 'Привет!'; // непустой текст: Sound.getSounds не отправляет звуки без него
 ctx.card.addImage('/path/to/photo.jpg', 'Название');
 ctx.sound.sounds = [{ key: '#hello#', sounds: ['/path/to/audio.mp3'] }];
+// ctx.tts тоже подойдёт, если текст ответа формируется отдельно
 ```
 
 - Images: PNG, JPEG, GIF up to 10 MB. Voice: **AMR or MP3** up to 2 MB and 60 seconds.
@@ -247,11 +269,29 @@ ctx.api.can('sendDocument'); // false — WeChat CS API has no arbitrary files
 
 Supported: `sendPhoto`, `sendAudio`. `sendDocument`, `sendVideo` and `answerCallback` log a warning and return `null`.
 
+## Incoming Attachments
+
+Use `getAttachments(ctx)` from `umbot/plugins` to read incoming photos, voice messages
+and videos. Calling `download()` on a photo or voice message fetches temporary media by
+`MediaId` through the Official Account API. For videos, the adapter exposes metadata
+and `download()` returns `null`.
+
 ## ⚠️ Limitations
 
-- `bot.start()` is not usable — see [The HTTP layer](#3-the-http-layer-required).
+- `bot.start()` serves plaintext webhooks only; Safe Mode (encrypted messages, `encoding_aes_key`) is not
+  implemented — use the manual endpoint with decryption in that mode (see [The HTTP layer](#3-the-http-layer)).
+- **umbot 3.2 addressing.** WeChat Official Accounts have no group chats, so the adapter leaves
+  `controller.chatId`/`threadId` unset: the conversation session key is the user id (unchanged from 3.1, existing
+  records keep working). The Customer Service API returns no message id and cannot edit or delete sent messages,
+  so the adapter does not implement `getSentMessageId`/`editMessage`/`deleteMessage` — `bot.editMessage()` and
+  `bot.deleteMessage()` throw `BotUnsupportedError`, and `bot.sendTo()` delivers the message but returns `null`
+  (no reference available). Use `bot.send()` for proactive WeChat messages.
+- `turnConcurrency` (per-conversation request policies, umbot 3.2) works as usual: the WeChat conversation key
+  is the sender id.
 - Message encryption (Safe Mode / `encoding_aes_key`) is not implemented; use the plaintext mode.
 - No inline keyboard: buttons are rendered as text.
+- **No typing indicator:** WeChat has no API to show "typing" — `bot.typing()` returns `false`, and
+  `bot.streaming()` (umbot 3.2) works in the buffered fallback: text is delivered once, on `finish()`.
 - **Message quota** of the Customer Service API: after a user message the bot may send up to **5** messages within
   48 hours; after subscribing, a menu tap or a QR scan — up to **3** within a minute. A reply is one text message plus
   one per image and per sound; the adapter logs a warning when a reply exceeds the quota.

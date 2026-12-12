@@ -175,3 +175,26 @@ export interface IWeChatMenuButton {
 export interface IWeChatMenu {
     button: IWeChatMenuButton[];
 }
+
+/**
+ * Служебное событие WeChat, у которого нет переносимого типа umbot
+ * (`TEMPLATESENDJOBFINISH`, `MASSSENDJOBFINISH`, `VIEW`, `scancode_*` и т.п.).
+ *
+ * Событие объявлено в реестре umbot 3.2: `bot.addEvent('wechat.service', …)`
+ * типизирован, как только импортирован адаптер. Служебные события не запускают
+ * команды, шаги и fallback — только зарегистрированные обработчики.
+ */
+export interface IWeChatServiceEvent {
+    /** Имя события WeChat (`TEMPLATESENDJOBFINISH`, `VIEW`, …) */
+    event?: string;
+    /** Статус служебного события, если платформа его прислала */
+    status?: string;
+    /** Остальные поля сырого запроса WeChat */
+    [key: string]: unknown;
+}
+
+declare module 'umbot' {
+    interface IEventTypeRegistry {
+        'wechat.service': IWeChatServiceEvent;
+    }
+}
