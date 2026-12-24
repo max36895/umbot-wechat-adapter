@@ -28,7 +28,7 @@ sent through the **Customer Service API** (`message/custom/send`) instead of the
 
 ## 📋 Requirements
 
-- Node.js `>= 20.19.0`
+- Node.js `>= 20.20.2`
 - `umbot ^3.2.0` (peer dependency; message addressing of 3.2 — see Limitations)
 - A WeChat Official Account with `Token`, `AppID` and `AppSecret`
 
