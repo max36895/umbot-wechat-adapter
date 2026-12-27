@@ -1,5 +1,7 @@
 import { AppContext, BotController, IControllerApi, TEventType } from 'umbot';
+import type { IIngressRequest, IIngressResult } from 'umbot';
 import { BasePlatformAdapter, EMPTY_CONTEXT_ERROR, EMPTY_QUERY_ERROR, pUtils } from 'umbot/plugins';
+import type { IAttachment } from 'umbot/plugins';
 import { buttonsToText } from './Button';
 import { cardProcessing } from './Card';
 import { soundProcessing } from './Sound';
@@ -7,6 +9,7 @@ import { T_WECHAT, WECHAT_MAX_TEXT_LENGTH } from './constants';
 import { IWeChatRequestContent } from './IWeChatPlatform';
 import { WeChatRequest } from './API/WeChatRequest';
 import { makeWeChatApi } from './apiFacade';
+import { WeChatIngress } from './ingress';
 import { verifyWeChatSignature } from './webhook';
 import { truncateUtf8 } from './utils';
 
@@ -21,6 +24,11 @@ const NONCE_HEADER = 'x-wechat-nonce';
 
 /** Допустимое расхождение `timestamp` подписи с текущим временем по умолчанию, сек */
 const DEFAULT_SIGNATURE_MAX_AGE = 300;
+/**
+ * Предельный срок HTTP-ответа WeChat, мс: при отсутствии ответа платформа
+ * закрывает соединение и повторяет доставку (до трёх раз).
+ */
+const ACK_DEADLINE_MS = 5000;
 
 /**
  * Сколько сообщений Customer Service API можно отправить в ответ: 5 за 48 часов после
@@ -43,9 +51,19 @@ const USER_MESSAGE_EVENTS: ReadonlySet<TEventType> = new Set([
  * изображения, видео, геолокацию и ссылки. Ответы отправляются через Customer
  * Service API, а на сам вебхук WeChat ждёт ответа не дольше 5 секунд — см. README.
  *
- * ⚠️ WeChat присылает вебхук в XML, а ядро umbot принимает только JSON, поэтому
- * встроенный сервер (`bot.start()`) с WeChat не работает. Разберите тело через
- * `parseWeChatXml()` и передайте объект в `bot.webhookEvent()` — пример в README.
+ * WeChat присылает вебхук в XML, а подпись — параметрами строки запроса. Адаптер
+ * разбирает такой вход сам (`handleIngress`), поэтому `bot.start()` работает без
+ * отдельного транспортного слоя. Для serverless и Safe Mode остаётся
+ * `parseWeChatXml()` + `bot.webhookEvent()` — пример в README.
+ *
+ * Адресация umbot 3.2: групповых чатов у Official Account нет, поэтому
+ * `controller.chatId`/`threadId` не заполняются — ключ разговорной сессии это
+ * `userId` (как и раньше, существующие записи читаются без миграции). Customer
+ * Service API не возвращает идентификатор сообщения и не умеет edit/delete,
+ * поэтому `getSentMessageId`/`editMessage`/`deleteMessage` не реализованы:
+ * `bot.editMessage()`/`bot.deleteMessage()` бросают `BotUnsupportedError`,
+ * а `bot.sendTo()` доставляет сообщение, но возвращает `null` — для проактивных
+ * сообщений используйте `bot.send()`.
  *
  * @example
  * ```ts
@@ -69,6 +87,20 @@ export class WeChatAdapter extends BasePlatformAdapter<IWeChatRequestContent> {
     signatureName = SIGNATURE_HEADER;
 
     /**
+     * HTTP-ingress: XML-тело, GET-верификация URL и подпись из query-параметров.
+     * Позволяет запускать WeChat через встроенный сервер (`bot.start()`), без
+     * отдельного транспортного слоя.
+     */
+    readonly #ingress = new WeChatIngress({
+        token: (): string | undefined =>
+            this.appContext?.appConfig.tokens[this.platformName]?.token as string | undefined,
+        signatureMaxAge: (): number => {
+            const value = this._platformOptions?.signature_max_age;
+            return typeof value === 'number' ? value : DEFAULT_SIGNATURE_MAX_AGE;
+        },
+    });
+
+    /**
      * Универсальные события, которые адаптер выставляет в `controller.eventType`.
      * Источник знания для валидации `bot.addEvent(...)`: без этого списка ядро
      * предупреждало бы, что платформа не умеет 'photo', 'voice' и остальные.
@@ -83,6 +115,20 @@ export class WeChatAdapter extends BasePlatformAdapter<IWeChatRequestContent> {
         'start',
         'subscribed',
         'unsubscribed',
+        // Служебные события без переносимого типа (TEMPLATESENDJOBFINISH, VIEW, …)
+        'wechat.service',
+    ];
+
+    /**
+     * Известные ключи опций адаптера: без объявления `app_id`/`app_secret` ядро
+     * предупреждало бы о «неизвестной опции» при каждом подключении — а это
+     * нормальная настройка из README.
+     */
+    protected override _knownPlatformOptions: readonly string[] = [
+        'app_id',
+        'app_secret',
+        'fetch_user_info',
+        'signature_max_age',
     ];
 
     /**
@@ -113,6 +159,33 @@ export class WeChatAdapter extends BasePlatformAdapter<IWeChatRequestContent> {
                 'WeChatAdapter: опция fetch_user_info больше ничего не делает — с 27.12.2021 WeChat не возвращает никнейм в user/info. Уберите её из настроек.',
             );
         }
+    }
+
+    /** @inheritDoc */
+    getAttachments(controller: BotController): IAttachment[] {
+        const query = controller.requestObject as IWeChatRequestContent | null;
+        const type = query?.MsgType;
+        if (type !== 'image' && type !== 'voice' && type !== 'video' && type !== 'shortvideo') {
+            return [];
+        }
+        const kind = type === 'image' ? 'photo' : type === 'voice' ? 'voice' : 'video';
+        const mediaId = query?.MediaId;
+        const { appContext } = controller;
+        return [
+            {
+                kind,
+                platform: this.platformName,
+                mimeType: null,
+                fileName: null,
+                fileSize: null,
+                url: type === 'image' ? (query?.PicUrl ?? null) : null,
+                native: query,
+                download: (options) =>
+                    mediaId && kind !== 'video'
+                        ? new WeChatRequest(appContext).downloadMedia(mediaId, options)
+                        : Promise.resolve(null),
+            },
+        ];
     }
 
     /**
@@ -178,6 +251,36 @@ export class WeChatAdapter extends BasePlatformAdapter<IWeChatRequestContent> {
         return Boolean(this.appContext?.appConfig.tokens[this.platformName]?.token);
     }
 
+    /**
+     * HTTP-ingress WeChat: GET-верификация URL и XML-вебхуки.
+     *
+     * На этом пути подпись проверяется по `signature/timestamp/nonce` из строки
+     * запроса, поэтому дублирование параметров в заголовки нужно только для
+     * `webhookEvent()` — serverless-путь без встроенного сервера.
+     * @param request Сырой HTTP-запрос
+     * @returns Разобранный payload, немедленный ответ (`echostr`/401) или `null`
+     */
+    handleIngress(request: IIngressRequest): IIngressResult | null {
+        return this.#ingress.handle(request);
+    }
+
+    /**
+     * Предельный срок HTTP-подтверждения WeChat — 5 секунд.
+     * @returns Срок в мс
+     */
+    getAckDeadline(): number {
+        return ACK_DEADLINE_MS;
+    }
+
+    /**
+     * Тело подтверждения необработанного запроса. WeChat повторяет доставку при
+     * непустом невалидном теле, поэтому успешный ответ — пустая строка.
+     * @returns Пустая строка
+     */
+    getBusyResponse(): string {
+        return '';
+    }
+
     async setQueryData(query: IWeChatRequestContent, controller: BotController): Promise<boolean> {
         if (!this.appContext) {
             controller.platformOptions.error = `WeChatAdapter.setQueryData(): ${EMPTY_CONTEXT_ERROR}`;
@@ -188,9 +291,14 @@ export class WeChatAdapter extends BasePlatformAdapter<IWeChatRequestContent> {
             return false;
         }
 
+        this.#resetRequestState(controller);
         controller.requestObject = query;
         controller.userId = query.FromUserName;
         controller.appType = this.platformName;
+        // Ответ уходит через Customer Service API, а WeChat ждёт HTTP-ответ 5 с.
+        // Раннее подтверждение с пустым телом снимает риск повтора при медленной
+        // отправке; при быстрой обработке обычный ответ придёт раньше дедлайна.
+        controller.platformOptions.ackEarly = { when: 'deadline', body: '' };
         // messageId === 0 ядро трактует как начало диалога (welcome-интент).
         // У событий MsgId нет, поэтому нулём помечается только подписка,
         // остальным событиям отдаём CreateTime — иначе welcome срабатывал
@@ -256,17 +364,45 @@ export class WeChatAdapter extends BasePlatformAdapter<IWeChatRequestContent> {
 
             default:
                 // Неизвестный тип сообщения: отвечать нечем, но и 400 отдавать нельзя —
-                // WeChat повторит доставку. Помечаем запрос как не требующий ответа.
+                // WeChat повторит доставку. Помечаем запрос как не требующий ответа;
+                // команды и fallback не запускаются, событие видно в addEvent('wechat.service').
                 this.appContext.logWarn(
                     `WeChatAdapter.setQueryData(): неизвестный MsgType "${query.MsgType}". Ответ не отправляется.`,
                 );
                 controller.skipAutoReply = true;
+                controller.platformOptions.eventHandlersOnly = true;
+                controller.eventType = 'wechat.service';
+                controller.payload = { msgType: query.MsgType };
                 controller.userCommand = `[${query.MsgType}]`;
                 controller.originalUserCommand = `[${query.MsgType}]`;
                 break;
         }
 
         return true;
+    }
+
+    /**
+     * Очищает состояние предыдущего запроса у переиспользованного контроллера
+     * (BotTest, повторный прогон): иначе payload, userMeta или skipAutoReply
+     * прошлого события повлияли бы на текущий turn.
+     * @param controller Контроллер запроса
+     */
+    #resetRequestState(controller: BotController): void {
+        const options = controller.platformOptions;
+        delete options.ackEarly;
+        delete options.eventHandlersOnly;
+        delete options.sendInInit;
+        delete options.ephemeral;
+        delete options.sendFailed;
+        controller.skipAutoReply = false;
+        controller.payload = null;
+        controller.userMeta = null;
+        controller.userCommand = '';
+        controller.originalUserCommand = '';
+        // У Official Account нет групповых чатов: ключ сессии — только userId.
+        controller.chatId = null;
+        controller.threadId = null;
+        controller.eventType = 'message';
     }
 
     #handleEvent(query: IWeChatRequestContent, controller: BotController): void {
@@ -281,8 +417,10 @@ export class WeChatAdapter extends BasePlatformAdapter<IWeChatRequestContent> {
                 controller.eventType = query.EventKey ? 'start' : 'subscribed';
                 break;
             case 'unsubscribe':
-                // Отписавшемуся отправить уже ничего нельзя.
+                // Отписавшемуся отправить уже ничего нельзя; команды и fallback
+                // на служебном событии не запускаются.
                 controller.skipAutoReply = true;
+                controller.platformOptions.eventHandlersOnly = true;
                 controller.userCommand = 'unsubscribe';
                 controller.originalUserCommand = 'unsubscribe';
                 controller.eventType = 'unsubscribed';
@@ -303,9 +441,11 @@ export class WeChatAdapter extends BasePlatformAdapter<IWeChatRequestContent> {
                 controller.eventType = 'callback';
                 break;
             case 'VIEW':
-                // Переход по ссылке из меню: ответа не требует.
+                // Переход по ссылке из меню: ответа не требует и команд не запускает.
                 controller.skipAutoReply = true;
-                controller.eventType = 'callback';
+                controller.platformOptions.eventHandlersOnly = true;
+                controller.eventType = 'wechat.service';
+                controller.payload = { event: 'VIEW', key: query.EventKey };
                 break;
             case 'LOCATION':
                 controller.userCommand = '[location]';
@@ -319,12 +459,15 @@ export class WeChatAdapter extends BasePlatformAdapter<IWeChatRequestContent> {
                 break;
             default:
                 // Служебные события (TEMPLATESENDJOBFINISH, MASSSENDJOBFINISH и т.п.)
-                // ответа не требуют. Раньше все они помечались как 'unsubscribed',
-                // из-за чего срабатывали обработчики отписки.
+                // ответа не требуют и не являются отпиской. Отдельное событие реестра
+                // 'wechat.service' не запускает команды, шаги и fallback.
                 this.appContext?.logWarn(
                     `WeChatAdapter.setQueryData(): необработанное событие "${query.Event}". Ответ не отправляется.`,
                 );
                 controller.skipAutoReply = true;
+                controller.platformOptions.eventHandlersOnly = true;
+                controller.eventType = 'wechat.service';
+                controller.payload = { event: query.Event, status: query.Status };
                 controller.userCommand = (query.Event || '').toLowerCase().trim();
                 controller.originalUserCommand = query.Event || '';
                 break;
@@ -346,7 +489,10 @@ export class WeChatAdapter extends BasePlatformAdapter<IWeChatRequestContent> {
         if (!query?.FromUserName || query.CreateTime === undefined) {
             return null;
         }
-        return `${query.FromUserName}:${query.CreateTime}:${query.Event ?? query.MsgType}`;
+        // EventKey/Ticket/Status различают пункты меню, QR-сценарии и исходы
+        // шаблонных рассылок: без них события в одну секунду (CreateTime — секунды)
+        // слились бы в один повтор.
+        return `${query.FromUserName}:${query.CreateTime}:${query.Event ?? query.MsgType}:${query.EventKey ?? ''}:${query.Ticket ?? ''}:${query.Status ?? ''}`;
     }
 
     /**
@@ -382,7 +528,9 @@ export class WeChatAdapter extends BasePlatformAdapter<IWeChatRequestContent> {
      *   повторяет доставку; ответ в другом формате WeChat считает ошибкой сервера.
      */
     async getContent(controller: BotController): Promise<string> {
-        if (controller.skipAutoReply) {
+        // skipAutoReply относится к ответу на входящий вебхук; явная проактивная
+        // отправка (bot.send(userId, ctx)) должна уйти даже с контроллера события.
+        if (controller.skipAutoReply && controller.platformOptions.isProactive !== true) {
             return '';
         }
         const api = new WeChatRequest(this.appContext as AppContext);
@@ -395,42 +543,86 @@ export class WeChatAdapter extends BasePlatformAdapter<IWeChatRequestContent> {
         this.#warnReplyLimit(controller, (text ? 1 : 0) + images.length + soundCount);
 
         if (text) {
-            await api.sendTextMessage(
+            const result = await api.sendTextMessage(
                 controller.userId as string,
                 truncateUtf8(text, WECHAT_MAX_TEXT_LENGTH, '...'),
             );
+            // Результат важен для bot.send()/sendTo(): отказ Customer Service API
+            // должен вернуть false, а не «успешную» пустую строку вебхука.
+            this.checkSendResult(controller, result);
         }
 
-        if (images.length) {
-            try {
-                await controller.card.getCards(cardProcessing, controller);
-            } catch (e) {
-                this.appContext?.logError(
-                    `WeChatAdapter.getContent(): ошибка отправки изображений: ${e instanceof Error ? e.message : String(e)}`,
-                    { error: e },
-                );
-            }
-        }
-
-        // tts голосом не отправляется: SpeechKit отдаёт OGG/Opus, а WeChat принимает AMR и MP3
-        if (soundCount) {
-            try {
-                await controller.sound.getSounds(controller.tts, soundProcessing, controller);
-            } catch (e) {
-                this.appContext?.logError(
-                    `WeChatAdapter.getContent(): ошибка обработки звука: ${e instanceof Error ? e.message : String(e)}`,
-                    { error: e },
-                );
-            }
-        }
+        await this.#sendImages(controller, images.length);
+        await this.#sendSounds(controller, soundCount);
 
         if (!text && !images.length && !soundCount) {
+            // Пустой ответ — недоставка для send()/broadcast(), как у встроенных
+            // чат-адаптеров; для диагностики отдельно отмечаем именно пустоту.
+            this.markEmptyResponse(controller);
+            this.checkSendResult(controller, null);
             this.appContext?.logWarn(
                 'WeChatAdapter.getContent(): ответ не содержит ни текста, ни tts, ни вложений — пользователю ничего не отправлено.',
             );
         }
 
         return '';
+    }
+
+    /**
+     * Отправляет изображения карточки отдельными сообщениями. Ошибка одного
+     * изображения не отменяет остальные, но ответ помечается неуспешным, если
+     * не ушло ни одного.
+     * @param controller Контроллер ответа
+     * @param count Сколько изображений настроено
+     */
+    async #sendImages(controller: BotController, count: number): Promise<void> {
+        if (!count) {
+            return;
+        }
+        try {
+            const sent = await controller.card.getCards(cardProcessing, controller);
+            // Успешная отправка отмечает responseSent для диагностики; пустой
+            // результат — недоставка, её должен видеть bot.send()/sendTo().
+            this.checkSendResult(controller, sent?.length ? sent : null);
+        } catch (e) {
+            this.checkSendResult(controller, null);
+            this.appContext?.logError(
+                `WeChatAdapter.getContent(): ошибка отправки изображений: ${e instanceof Error ? e.message : String(e)}`,
+                { error: e },
+            );
+        }
+    }
+
+    /**
+     * Отправляет звуки отдельными голосовыми сообщениями. tts голосом не
+     * отправляется: SpeechKit отдаёт OGG/Opus, а WeChat принимает AMR и MP3.
+     * @param controller Контроллер ответа
+     * @param count Сколько звуков настроено
+     */
+    async #sendSounds(controller: BotController, count: number): Promise<void> {
+        if (!count) {
+            return;
+        }
+        // Sound.getSounds не вызывает обработчик с пустым текстом, поэтому без
+        // tts берём текст ответа: сами звуки от него не зависят.
+        const text = controller.tts ?? controller.text;
+        if (!text) {
+            this.appContext?.logWarn(
+                'WeChatAdapter.getContent(): звуки не отправлены — пустой tts и текст ответа.',
+            );
+            this.checkSendResult(controller, null);
+            return;
+        }
+        try {
+            const sent = await controller.sound.getSounds(text, soundProcessing, controller);
+            this.checkSendResult(controller, sent?.length ? sent : null);
+        } catch (e) {
+            this.checkSendResult(controller, null);
+            this.appContext?.logError(
+                `WeChatAdapter.getContent(): ошибка обработки звука: ${e instanceof Error ? e.message : String(e)}`,
+                { error: e },
+            );
+        }
     }
 
     /**

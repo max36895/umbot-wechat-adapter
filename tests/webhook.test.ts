@@ -42,6 +42,19 @@ describe('parseWeChatXml', () => {
         expect(res?.EventKey).toBe('');
     });
 
+    it('приводит числовые поля к числам: XML не знает типов', () => {
+        const xml =
+            '<xml><ToUserName>a</ToUserName><FromUserName>b</FromUserName><CreateTime>1</CreateTime>' +
+            '<MsgType>location</MsgType><Location_X>55.75</Location_X>' +
+            '<Location_Y>37.61</Location_Y><Scale>16</Scale><Label>Москва</Label></xml>';
+        const res = parseWeChatXml(xml);
+        expect(res?.Location_X).toBe(55.75);
+        expect(res?.Location_Y).toBe(37.61);
+        expect(res?.Scale).toBe(16);
+        expect(res?.Label).toBe('Москва');
+        expect(typeof parseWeChatXml(xml)?.CreateTime).toBe('number');
+    });
+
     it('возвращает null на постороннем теле', () => {
         expect(parseWeChatXml('')).toBeNull();
         expect(parseWeChatXml('{"update_id":1}')).toBeNull();

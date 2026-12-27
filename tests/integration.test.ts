@@ -25,6 +25,11 @@ const xml = (content: string): string =>
     `<CreateTime>1700000000</CreateTime><MsgType><![CDATA[text]]></MsgType>` +
     `<Content><![CDATA[${content}]]></Content><MsgId>7</MsgId></xml>`;
 
+const serviceXml = (event: string, status: string): string =>
+    `<xml><ToUserName><![CDATA[gh_acc]]></ToUserName><FromUserName><![CDATA[open_1]]></FromUserName>` +
+    `<CreateTime>1700000000</CreateTime><MsgType><![CDATA[event]]></MsgType>` +
+    `<Event><![CDATA[${event}]]></Event><Status><![CDATA[${status}]]></Status></xml>`;
+
 const headers = (
     timestamp = String(Math.floor(Date.now() / 1000)),
     nonce = 'n',
@@ -77,6 +82,28 @@ describe('сквозной прогон через bot.webhookEvent', () => {
             'x-wechat-nonce': 'n',
         });
         expect(res.statusCode).toBe(401);
+        expect(sendTextMessage).not.toHaveBeenCalled();
+    });
+
+    it('служебное событие доходит до addEvent(wechat.service), но не до команд', async () => {
+        const handler = jest.fn();
+        const command = jest.fn();
+        bot.addEvent('wechat.service', handler);
+        bot.addCommand('templatesendjobfinish', ['templatesendjobfinish'], command);
+
+        const res = await bot.webhookEvent(
+            parseWeChatXml(serviceXml('TEMPLATESENDJOBFINISH', 'failed:user block')),
+            headers(),
+        );
+
+        expect(res.statusCode).toBe(200);
+        expect(res.body).toBe('');
+        expect(handler).toHaveBeenCalledTimes(1);
+        expect(handler.mock.calls[0][0].payload).toEqual({
+            event: 'TEMPLATESENDJOBFINISH',
+            status: 'failed:user block',
+        });
+        expect(command).not.toHaveBeenCalled();
         expect(sendTextMessage).not.toHaveBeenCalled();
     });
 });

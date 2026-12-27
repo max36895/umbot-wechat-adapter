@@ -5,6 +5,8 @@ import {
     IWeChatUserInfo,
 } from '../IWeChatPlatform';
 import { AppContext, Request, Text } from 'umbot';
+import { downloadAttachmentFile } from 'umbot/plugins';
+import type { IAttachmentDownloadOptions } from 'umbot/plugins';
 import { T_WECHAT } from '../constants';
 
 /**
@@ -91,6 +93,37 @@ export class WeChatRequest {
      */
     public get lastErrorCode(): number | undefined {
         return this.#lastErrorCode;
+    }
+
+    /**
+     * Скачивает временное изображение или голосовое сообщение по MediaId.
+     * @param mediaId Идентификатор входящего медиа
+     * @param options Предел размера и тайм-аут загрузки
+     * @returns Байты медиа или null при отказе WeChat
+     * @example
+     * const bytes = await request.downloadMedia(mediaId);
+     */
+    public async downloadMedia(
+        mediaId: string,
+        options?: IAttachmentDownloadOptions,
+    ): Promise<Buffer | null> {
+        const accessToken = await this.#getAccessToken();
+        if (!accessToken) return null;
+
+        const url = new URL(API_BASE + '/media/get');
+        url.search = new URLSearchParams({
+            access_token: accessToken,
+            media_id: mediaId,
+        }).toString();
+        const file = await downloadAttachmentFile(this.#appContext, url.href, options, {
+            redirect: 'error',
+        });
+        // WeChat возвращает JSON с errcode даже при HTTP 200.
+        if (file?.subarray(0, 32).toString().trimStart().startsWith('{')) {
+            this.#appContext.logWarn('WeChat media/get: сервер не вернул медиафайл.');
+            return null;
+        }
+        return file;
     }
 
     #tokenStore(): IWeChatTokenStore {

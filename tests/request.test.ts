@@ -1,8 +1,9 @@
 import { promises as fs } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { AppContext } from 'umbot';
-import { WeChatRequest } from '../src';
+import { AppContext, BotController } from 'umbot';
+import { getAttachments } from 'umbot/plugins';
+import { WeChatAdapter, WeChatRequest } from '../src';
 
 interface ICall {
     url: string;
@@ -38,6 +39,45 @@ describe('WeChatRequest', () => {
             calls.push({ url, method: init?.method ?? 'GET', body });
             return json(handler(url));
         };
+    });
+
+    it('лениво скачивает фото через media/get и отбрасывает JSON с ошибкой', async () => {
+        const fetchApi = appContext.httpClient;
+        const fetchMedia = jest
+            .fn()
+            .mockResolvedValueOnce(new Response(new Uint8Array([1, 2])))
+            .mockResolvedValueOnce(json({ errcode: 40007 }));
+        appContext.httpClient = (input, init): Promise<Response> =>
+            String(input).includes('/media/get') ? fetchMedia(input, init) : fetchApi(input, init);
+        // umbot 3.2 скачивает публичные вложения своим SSRF-безопасным клиентом;
+        // тест обязан подменить именно этот хук, иначе запрос уйдёт в сеть.
+        appContext.attachmentHttpClient = appContext.httpClient;
+        const adapter = new WeChatAdapter();
+        adapter.init(appContext);
+        const controller = new BotController(appContext);
+        controller.appType = adapter.platformName;
+        controller.requestObject = {
+            MsgType: 'image',
+            MediaId: 'x&y',
+            PicUrl: 'https://cdn.example/a',
+        };
+
+        const [photo] = getAttachments(controller);
+        expect(photo?.kind).toBe('photo');
+        expect(calls).toHaveLength(0);
+        expect(fetchMedia).not.toHaveBeenCalled();
+        expect(await photo?.download()).toEqual(Buffer.from([1, 2]));
+        expect(fetchMedia).toHaveBeenCalledWith(
+            'https://api.weixin.qq.com/cgi-bin/media/get?access_token=token_1&media_id=x%26y',
+            expect.objectContaining({ redirect: 'error' }),
+        );
+        expect(await photo?.download()).toBeNull();
+
+        controller.requestObject = { MsgType: 'shortvideo', MediaId: 'video-id' };
+        const [video] = getAttachments(controller);
+        expect(video?.kind).toBe('video');
+        expect(await video?.download()).toBeNull();
+        expect(fetchMedia).toHaveBeenCalledTimes(2);
     });
 
     it('берёт токен через stable_token в обычном режиме и кэширует его для всех экземпляров', async () => {

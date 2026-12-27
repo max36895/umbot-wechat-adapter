@@ -18,6 +18,21 @@ import { IWeChatRequestContent } from './IWeChatPlatform';
  */
 export const WECHAT_MAX_XML_LENGTH = 1024 * 1024;
 
+/**
+ * Поля WeChat, которые в контракте `IWeChatRequestContent` объявлены числами.
+ * `MsgId` — 64-битный: числом остаётся только при безопасном целом.
+ */
+const NUMERIC_FIELDS = [
+    'CreateTime',
+    'MsgId',
+    'Location_X',
+    'Location_Y',
+    'Scale',
+    'Latitude',
+    'Longitude',
+    'Precision',
+] as const;
+
 const CDATA_START = '<![CDATA[';
 const CDATA_END = ']]>';
 const TAG_NAME_REG = /^[A-Za-z_][\w.-]*$/;
@@ -109,16 +124,16 @@ export function parseWeChatXml(xml: string): IWeChatRequestContent | null {
         return null;
     }
     const result: Record<string, unknown> = { ...fields };
-    if (fields.CreateTime !== undefined && fields.CreateTime !== '') {
-        const createTime = Number(fields.CreateTime);
-        if (!isNaN(createTime)) {
-            result.CreateTime = createTime;
+    // XML не знает типов: числами остаются только поля, которые в контракте
+    // объявлены числовыми. Иначе userMeta.location содержал бы строки.
+    for (const field of NUMERIC_FIELDS) {
+        const value = fields[field];
+        if (value === undefined || value === '') {
+            continue;
         }
-    }
-    if (fields.MsgId !== undefined && fields.MsgId !== '') {
-        const msgId = Number(fields.MsgId);
-        if (Number.isSafeInteger(msgId)) {
-            result.MsgId = msgId;
+        const num = Number(value);
+        if (Number.isFinite(num)) {
+            result[field] = field === 'MsgId' && !Number.isSafeInteger(num) ? value : num;
         }
     }
     return result as unknown as IWeChatRequestContent;

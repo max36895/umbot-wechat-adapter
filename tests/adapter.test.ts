@@ -263,17 +263,26 @@ describe('WeChatAdapter', () => {
                 expect(controller.messageId).toBe(1700000000);
             });
 
-            it('unsubscribe не требует ответа', async () => {
+            it('unsubscribe не требует ответа и не запускает команды', async () => {
                 await adapter.setQueryData(event('unsubscribe'), controller);
                 expect(controller.eventType).toBe('unsubscribed');
                 expect(controller.skipAutoReply).toBe(true);
+                expect(controller.platformOptions.eventHandlersOnly).toBe(true);
             });
 
-            it('неизвестное событие не считается отпиской', async () => {
+            it('VIEW — служебное событие без команд и fallback', async () => {
+                await adapter.setQueryData(event('VIEW'), controller);
+                expect(controller.eventType).toBe('wechat.service');
+                expect(controller.skipAutoReply).toBe(true);
+                expect(controller.platformOptions.eventHandlersOnly).toBe(true);
+            });
+
+            it('неизвестное событие не считается отпиской и не запускает команды', async () => {
                 await adapter.setQueryData(event('TEMPLATESENDJOBFINISH'), controller);
                 expect(controller.eventType).not.toBe('unsubscribed');
-                expect(controller.eventType).toBe('message');
+                expect(controller.eventType).toBe('wechat.service');
                 expect(controller.skipAutoReply).toBe(true);
+                expect(controller.platformOptions.eventHandlersOnly).toBe(true);
             });
         });
     });
@@ -283,9 +292,40 @@ describe('WeChatAdapter', () => {
             expect(adapter.getDeliveryId(request({ MsgId: 42 }))).toBe('42');
         });
 
-        it('событие без MsgId — по отправителю, времени и типу события', () => {
+        it('событие без MsgId — по отправителю, времени, типу и EventKey', () => {
             const event = request({ MsgType: 'event', Event: 'CLICK', MsgId: undefined });
-            expect(adapter.getDeliveryId(event)).toBe('open_id_1:1700000000:CLICK');
+            expect(adapter.getDeliveryId(event)).toBe('open_id_1:1700000000:CLICK:::');
+            expect(
+                adapter.getDeliveryId(
+                    request({
+                        MsgType: 'event',
+                        Event: 'CLICK',
+                        EventKey: 'buy',
+                        MsgId: undefined,
+                    }),
+                ),
+            ).toBe('open_id_1:1700000000:CLICK:buy::');
+            expect(
+                adapter.getDeliveryId(
+                    request({
+                        MsgType: 'event',
+                        Event: 'SCAN',
+                        EventKey: 'qrscene_1',
+                        Ticket: 'ticket-1',
+                        MsgId: undefined,
+                    }),
+                ),
+            ).toBe('open_id_1:1700000000:SCAN:qrscene_1:ticket-1:');
+            expect(
+                adapter.getDeliveryId(
+                    request({
+                        MsgType: 'event',
+                        Event: 'TEMPLATESENDJOBFINISH',
+                        Status: 'failed:user block',
+                        MsgId: undefined,
+                    }),
+                ),
+            ).toBe('open_id_1:1700000000:TEMPLATESENDJOBFINISH:::failed:user block');
         });
 
         it('без отправителя или времени — null (без дедупликации)', () => {
@@ -293,6 +333,52 @@ describe('WeChatAdapter', () => {
                 adapter.getDeliveryId(request({ MsgId: undefined, CreateTime: undefined })),
             ).toBeNull();
             expect(adapter.getDeliveryId(null as unknown as IWeChatRequestContent)).toBeNull();
+        });
+    });
+
+    describe('Webhook/ack contract umbot 3.2', () => {
+        it('разрешает ранний ack по дедлайну: ответ уходит через API, тело пустое', async () => {
+            await adapter.setQueryData(request(), controller);
+            expect(controller.platformOptions.ackEarly).toEqual({
+                when: 'deadline',
+                body: '',
+            });
+        });
+
+        it('getAckDeadline — 5 секунд, getBusyResponse — пустая строка', () => {
+            expect(adapter.getAckDeadline()).toBe(5000);
+            expect(adapter.getBusyResponse()).toBe('');
+        });
+
+        it('неизвестный MsgType не запускает команды и виден как wechat.service', async () => {
+            await adapter.setQueryData(request({ MsgType: 'miniprogrampage' }), controller);
+            expect(controller.eventType).toBe('wechat.service');
+            expect(controller.platformOptions.eventHandlersOnly).toBe(true);
+            expect(controller.skipAutoReply).toBe(true);
+        });
+
+        it('сбрасывает состояние прошлого запроса у переиспользованного контроллера', async () => {
+            controller.chatId = 'C_OLD';
+            controller.threadId = 'thread_old';
+            controller.payload = { old: true };
+            controller.userMeta = { old: true };
+            controller.skipAutoReply = true;
+            controller.userCommand = 'old';
+            controller.originalUserCommand = 'Old';
+            controller.platformOptions.eventHandlersOnly = true;
+            controller.platformOptions.ephemeral = true;
+
+            await adapter.setQueryData(request(), controller);
+
+            expect(controller.chatId).toBeNull();
+            expect(controller.threadId).toBeNull();
+            expect(controller.payload).toBeNull();
+            expect(controller.userMeta).toBeNull();
+            expect(controller.skipAutoReply).toBe(false);
+            expect(controller.userCommand).toBe('привет');
+            expect(controller.originalUserCommand).toBe('Привет');
+            expect(controller.platformOptions.eventHandlersOnly).toBeUndefined();
+            expect(controller.platformOptions.ephemeral).toBeUndefined();
         });
     });
 
@@ -305,6 +391,29 @@ describe('WeChatAdapter', () => {
             controller.text = 'Ответ';
             expect(await adapter.getContent(controller)).toBe('');
             expect(sendTextMessage).toHaveBeenCalledWith('open_id_1', 'Ответ');
+            expect(controller.platformOptions.sendFailed).toBeUndefined();
+        });
+
+        it('отказ Customer Service API помечает sendFailed — bot.send вернёт false', async () => {
+            sendTextMessage.mockResolvedValueOnce(null);
+            controller.text = 'Ответ';
+            await adapter.getContent(controller);
+            expect(controller.platformOptions.sendFailed).toBe(true);
+        });
+
+        it('звуки без tts и текста не считаются доставленными', async () => {
+            controller.text = '';
+            controller.tts = null;
+            controller.sound.sounds = [{ key: '#a#', sounds: ['/tmp/missing.mp3'] }];
+            await adapter.getContent(controller);
+            expect(controller.platformOptions.sendFailed).toBe(true);
+        });
+
+        it('пустой ответ помечается недоставленным', async () => {
+            controller.text = '';
+            controller.tts = null;
+            await adapter.getContent(controller);
+            expect(controller.platformOptions.sendFailed).toBe(true);
         });
 
         it('отправляет tts, если текст пуст', async () => {
